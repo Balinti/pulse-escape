@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pulse Escape - Free HTML5 Game</title>
+<meta name="description" content="Play Pulse Escape - Tap to phase-shift your yacht left or right through accelerating neon asteroid rings across a dream grid.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:title" content="Pulse Escape - Free HTML5 Game">
+<meta property="og:description" content="Phase-lock your crystal shard through collapsing neon rings. Match phase, time the gap, survive the rift.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/pulse-escape/">
+<meta name="theme-color" content="#0a0010">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{
+    background:#0a0010;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    min-height:100vh;
+    overflow:hidden;
+    font-family:'Segoe UI',Arial,sans-serif;
+    touch-action:none;
+  }
+  #wrap{
+    position:relative;
+    width:min(420px,100vw);
+    height:min(750px,100vh);
+  }
+  canvas{
+    display:block;
+    width:100%;
+    height:100%;
+    cursor:pointer;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(function(){
+'use strict';
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+
+let W, H, DPR;
+function resize(){
+  DPR = window.devicePixelRatio||1;
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  canvas.width = W*DPR;
+  canvas.height = H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Constants ──────────────────────────────────────────────────────────────
+const PHASES = ['surge','void'];
+const PHASE_HUE = { surge: 300, void: 190 };  // magenta vs cyan
+const CRACK_MAX = 3;
+const STREAK_BURST = 5;
+
+// Ring types (introduced progressively)
+// 0=standard, 1=double-gap, 2=narrow, 3=split(two colors), 4=pulse(blinks)
+const RING_TYPES = [0,0,0,0,0,1,0,1,2,0,1,2,3,0,2,3,4];
+
+// ── State ───────────────────────────────────────────────────────────────────
+let state, score, best, cracks, streak, multiplier;
+let playerPhase; // 'surge' or 'void'
+let rings, particles, shakeTimer, shakeAmt;
+let speed, spawnTimer, spawnInterval;
+let hueOffset, frameCount;
+let burstActive, burstTimer;
+let ringsSinceLastType;
+
+function init(){
+  state = 'start';
+  score = 0;
+  best = parseInt(localStorage.getItem('vp_best')||'0');
+  cracks = 0;
+  streak = 0;
+  multiplier = 1;
+  playerPhase = 'surge';
+  rings = [];
+  particles = [];
+  shakeTimer = 0;
+  shakeAmt = 0;
+  speed = 1.8;
+  spawnTimer = 0;
+  spawnInterval = 120;
+  hueOffset = 0;
+  frameCount = 0;
+  burstActive = false;
+  burstTimer = 0;
+  ringsSinceLastType = 0;
+}
+init();
+
+// ── Ring factory ─────────────────────────────────────────────────────────
+function getRingType(){
+  // introduce types gradually by score
+  let maxType = 0;
+  if(score>=20) maxType=1;
+  if(score>=50) maxType=2;
+  if(score>=90) maxType=3;
+  if(score>=140) maxType=4;
+  const available = [];
+  for(let i=0;i<=maxType;i++) available.push(i);
+  return available[Math.floor(Math.random()*available.length)];
+}
+
+function spawnRing(){
+  const type = getRingType();
+  const phase = PHASES[Math.floor(Math.random()*2)];
+  const gapSize = type===2 ? 0.28 : 0.45; // narrow vs normal
+  const gapSpeed = (0.012 + score*0.00015) * (Math.random()<0.5?1:-1);
+  const gapAngle = Math.random()*Math.PI*2;
+
+  const ring = {
+    type,
+    phase,
+    y: -60,
+    radius: Math.min(W,H)*0.38,
+    gapAngle,
+    gapSpeed,
+    gapSize,        // radians half-width
+    cracked: false,
+    pierced: false,
+    alpha: 1,
+    blinkTimer: 0,
+    blinkOn: true,
+    // for type 3 (split): second gap in opposite phase
+    phase2: phase==='surge'?'void':'surge',
+    gapAngle2: gapAngle + Math.PI + (Math.random()-0.5)*0.4,
+    // shrink as it approaches player
+    shrinkRate: 0
+  };
+  rings.push(ring);
+}
+
+// ── Particles ──────────────────────────────────────────────────────────────
+function spawnShards(x, y, hue, count){
+  for(let i=0;i<count;i++){
+    const a = (Math.PI*2/count)*i + Math.random()*0.3;
+    const spd = 3+Math.random()*5;
+    particles.push({
+      x, y,
+      vx: Math.cos(a)*spd,
+      vy: Math.sin(a)*spd,
+      life: 1,
+      decay: 0.03+Math.random()*0.03,
+      size: 2+Math.random()*4,
+      hue,
+      shape: Math.random()<0.5?'tri':'rect'
+    });
+  }
+}
+
+function spawnCrackParticles(x, y){
+  for(let i=0;i<14;i++){
+    const a = Math.random()*Math.PI*2;
+    const spd = 2+Math.random()*4;
+    particles.push({
+      x, y,
+      vx: Math.cos(a)*spd,
+      vy: Math.sin(a)*spd,
+      life: 1,
+      decay: 0.04+Math.random()*0.04,
+      size: 2+Math.random()*3,
+      hue: 30,
+      shape: 'rect'
+    });
+  }
+}
+
+// ── Player (crystal shard at bottom-center) ────────────────────────────────
+const PLAYER = {
+  get x(){ return W/2; },
+  get y(){ return H*0.78; },
+  size: 18,
+  pulseT: 0
+};
+
+// ── Input ──────────────────────────────────────────────────────────────────
+function handleInput(){
+  if(state==='start'){
+    state='playing';
+    return;
+  }
+  if(state==='gameover'){
+    init();
+    state='playing';
+    return;
+  }
+  if(state==='playing'){
+    // toggle phase
+    playerPhase = playerPhase==='surge'?'void':'surge';
+    // small tap particle burst
+    const hue = PHASE_HUE[playerPhase];
+    for(let i=0;i<8;i++){
+      const a = Math.random()*Math.PI*2;
+      particles.push({
+        x: PLAYER.x, y: PLAYER.y,
+        vx: Math.cos(a)*(1+Math.random()*2),
+        vy: Math.sin(a)*(1+Math.random()*2),
+        life:1, decay:0.06, size:3, hue, shape:'rect'
+      });
+    }
+  }
+}
+
+canvas.addEventListener('pointerdown', e=>{ e.preventDefault(); handleInput(); });
+document.addEventListener('keydown', e=>{
+  if(e.code==='Space'||e.code==='Enter'){ e.preventDefault(); handleInput(); }
+});
+
+// ── Collision: is the player in a valid gap? ──────────────────────────────
+function playerInGap(ring){
+  // The ring passes through player's y. Player is at center X.
+  // We represent player position as angle from ring center.
+  const dx = PLAYER.x - W/2; // always 0 since player is centered
+  const dy = PLAYER.y - (H/2 + ring.yOff||0);
+  // Since ring is always centered horizontally, player angle is straight down = PI/2
+  const playerAngle = Math.PI/2; // player is always at bottom of ring
+  // gap centered at ring.gapAngle, half-width ring.gapSize
+  function inGap(gAngle, gSize){
+    let diff = playerAngle - gAngle;
+    // normalize to [-PI, PI]
+    while(diff>Math.PI) diff-=Math.PI*2;
+    while(diff<-Math.PI) diff+=Math.PI*2;
+    return Math.abs(diff) < gSize;
+  }
+  if(ring.type===3){
+    // two gaps, each in different phase
+    const matchPhase = ring.phase===playerPhase;
+    const matchPhase2 = ring.phase2===playerPhase;
+    if(matchPhase && inGap(ring.gapAngle, ring.gapSize)) return true;
+    if(matchPhase2 && inGap(ring.gapAngle2, ring.gapSize)) return true;
+    // also allow wrong-phase gap if perfectly timed (gap timing skill)
+    if(inGap(ring.gapAngle, ring.gapSize)) return true;
+    if(inGap(ring.gapAngle2, ring.gapSize)) return true;
+    return false;
+  }
+  // phase match: auto-aligns (the gap is wherever the player is effectively)
+  if(ring.phase===playerPhase) return true; // phase match = auto thread
+  // wrong phase: must time the rotating gap manually
+  return inGap(ring.gapAngle, ring.gapSize);
+}
+
+// ── Update ─────────────────────────────────────────────────────────────────
+function update(){
+  frameCount++;
+  hueOffset = (hueOffset+0.3)%360;
+  PLAYER.pulseT += 0.08;
+
+  if(burstActive){
+    burstTimer--;
+    if(burstTimer<=0) burstActive=false;
+  }
+
+  // Difficulty ramp
+  speed = 1.8 + score*0.022 + frameCount*0.00015;
+  spawnInterval = Math.max(55, 120 - score*0.5);
+
+  // Spawn
+  spawnTimer++;
+  if(spawnTimer>=spawnInterval){
+    spawnTimer=0;
+    spawnRing();
+  }
+
+  // Shake decay
+  if(shakeTimer>0) shakeTimer--;
+
+  // Update rings
+  const ringPassY = PLAYER.y;
+  for(let i=rings.length-1;i>=0;i--){
+    const r = rings[i];
+    r.y += speed * (burstActive?0.6:1);
+    r.gapAngle += r.gapSpeed * (burstActive?0.5:1);
+    r.gapAngle2 += r.gapSpeed * (burstActive?0.5:1) * -0.7;
+
+    // Pulse blink
+    if(r.type===4){
+      r.blinkTimer++;
+      if(r.blinkTimer%18===0) r.blinkOn=!r.blinkOn;
+    }
+
+    // Ring passes through player Y
+    if(!r.pierced && r.y >= ringPassY - 8 && r.y <= ringPassY + speed*3){
+      r.pierced = true;
+      const passed = playerInGap(r);
+      if(passed){
+        // PIERCE!
+        streak++;
+        if(streak>=STREAK_BURST && !burstActive){
+          burstActive=true;
+          burstTimer=90;
+        }
+        multiplier = Math.min(streak>=4?4:streak>=3?3:streak>=2?2:1, 4);
+        score += multiplier;
+        // shards
+        const hue = PHASE_HUE[r.phase];
+        spawnShards(W/2, ringPassY, hue, 24);
+        // ring fade
+        r.alpha=0.6;
+      } else {
+        // CRACK
+        streak=0;
+        multiplier=1;
+        cracks++;
+        shakeTimer=18;
+        shakeAmt=10;
+        spawnCrackParticles(W/2, ringPassY);
+        r.cracked=true;
+        if(cracks>=CRACK_MAX){
+          state='gameover';
+          if(score>best){
+            best=score;
+            localStorage.setItem('vp_best',best);
+          }
+          // big shatter
+          spawnShards(W/2, PLAYER.y, PHASE_HUE[playerPhase], 40);
+          return;
+        }
+      }
+    }
+
+    // Remove off-screen
+    if(r.y > H+80){
+      rings.splice(i,1);
+    }
+  }
+
+  // Particles
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.x+=p.vx;
+    p.y+=p.vy;
+    p.vx*=0.92;
+    p.vy*=0.92;
+    p.life-=p.decay;
+    if(p.life<=0) particles.splice(i,1);
+  }
+}
+
+// ── Draw helpers ────────────────────────────────────────────────────────────
+function drawGrid(){
+  ctx.save();
+  const gridAlpha = 0.07 + (burstActive?0.04:0);
+  ctx.strokeStyle=`hsla(${hueOffset+200},80%,60%,${gridAlpha})`;
+  ctx.lineWidth=1;
+  const spacing=40;
+  const yOff = (frameCount*speed*0.3)%spacing;
+  for(let x=0;x<W;x+=spacing){
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+  }
+  for(let y=-spacing+yOff;y<H;y+=spacing){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawRing(r){
+  if(r.type===4 && !r.blinkOn) return;
+  const cx=W/2, cy=r.y;
+  const hue=PHASE_HUE[r.phase];
+  const glow=r.cracked?30:hue;
+  ctx.save();
+  ctx.globalAlpha=r.alpha*(r.cracked?0.4:1);
+
+  // Draw arc with gap
+  function drawArc(gAngle, gSize, strokeHue){
+    const start=gAngle+gSize;
+    const end=gAngle+Math.PI*2-gSize;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r.radius, start, end);
+    // Glow
+    ctx.shadowBlur=20;
+    ctx.shadowColor=`hsl(${strokeHue},100%,65%)`;
+    ctx.strokeStyle=`hsl(${strokeHue},100%,65%)`;
+    ctx.lineWidth=r.type===2?3:5;
+    ctx.stroke();
+    ctx.shadowBlur=0;
+  }
+
+  if(r.type===3){
+    drawArc(r.gapAngle, r.gapSize, hue);
+    drawArc(r.gapAngle2, r.gapSize, PHASE_HUE[r.phase2]);
+  } else {
+    drawArc(r.gapAngle, r.gapSize, r.cracked?30:hue);
+  }
+
+  // Phase indicator dot
+  if(!r.cracked){
+    const indicatorAngle = r.gapAngle; // gap center
+    const ix=cx+Math.cos(indicatorAngle)*r.radius;
+    const iy=cy+Math.sin(indicatorAngle)*r.radius;
+    ctx.beginPath();
+    ctx.arc(ix,iy,6,0,Math.PI*2);
+    ctx.fillStyle=`hsl(${hue},100%,80%)`;
+    ctx.shadowBlur=10;
+    ctx.shadowColor=`hsl(${hue},100%,80%)`;
+    ctx.fill();
+    ctx.shadowBlur=0;
+  }
+
+  ctx.restore();
+}
+
+function drawPlayer(){
+  const x=PLAYER.x, y=PLAYER.y;
+  const s=PLAYER.size;
+  const hue=PHASE_HUE[playerPhase];
+  const pulse=0.85+Math.sin(PLAYER.pulseT)*0.15;
+  const sz=s*pulse;
+
+  ctx.save();
+  ctx.shadowBlur=burstActive?40:20;
+  ctx.shadowColor=`hsl(${hue},100%,70%)`;
+
+  // Crystal shard (triangle pointing up)
+  ctx.beginPath();
+  ctx.moveTo(x, y-sz);
+  ctx.lineTo(x-sz*0.6, y+sz*0.5);
+  ctx.lineTo(x+sz*0.6, y+sz*0.5);
+  ctx.closePath();
+
+  const grad=ctx.createLinearGradient(x-sz,y-sz,x+sz,y+sz);
+  grad.addColorStop(0,`hsl(${hue},100%,80%)`);
+  grad.addColorStop(1,`hsl(${hue+40},100%,60%)`);
+  ctx.fillStyle=grad;
+  ctx.fill();
+
+  // Inner facet
+  ctx.beginPath();
+  ctx.moveTo(x,y-sz*0.6);
+  ctx.lineTo(x-sz*0.25,y+sz*0.2);
+  ctx.lineTo(x+sz*0.25,y+sz*0.2);
+  ctx.closePath();
+  ctx.fillStyle=`hsla(${hue+60},100%,95%,0.6)`;
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawParticles(){
+  for(const p of particles){
+    ctx.save();
+    ctx.globalAlpha=p.life;
+    ctx.fillStyle=`hsl(${p.hue},100%,70%)`;
+    ctx.shadowBlur=8;
+    ctx.shadowColor=`hsl(${p.hue},100%,70%)`;
+    if(p.shape==='tri'){
+      ctx.beginPath();
+      ctx.moveTo(p.x,p.y-p.size);
+      ctx.lineTo(p.x-p.size*0.7,p.y+p.size*0.5);
+      ctx.lineTo(p.x+p.size*0.7,p.y+p.size*0.5);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillRect(p.x-p.size/2,p.y-p.size/2,p.size,p.size);
+    }
+    ctx.restore();
+  }
+}
+
+function drawCracks(){
+  const cx=W/2, cy=H*0.94;
+  for(let i=0;i<CRACK_MAX;i++){
+    const filled=i<cracks;
+    ctx.save();
+    ctx.strokeStyle=filled?`hsl(30,100%,60%)`:`hsl(${hueOffset},60%,40%)`;
+    ctx.fillStyle=filled?`hsl(30,100%,60%)`:`transparent`;
+    ctx.lineWidth=2;
+    ctx.shadowBlur=filled?10:0;
+    ctx.shadowColor='hsl(30,100%,60%)';
+    const x=cx + (i-1)*28;
+    // Crack icon: small diamond
+    ctx.beginPath();
+    ctx.moveTo(x,cy-7);
+    ctx.lineTo(x+5,cy);
+    ctx.lineTo(x,cy+7);
+    ctx.lineTo(x-5,cy);
+    ctx.closePath();
+    if(filled) ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawHUD(){
+  // Score
+  ctx.save();
+  ctx.textAlign='center';
+  ctx.font=`bold ${W*0.09}px 'Segoe UI',Arial`;
+  ctx.fillStyle=`hsl(${hueOffset},80%,80%)`;
+  ctx.shadowBlur=15;
+  ctx.shadowColor=`hsl(${hueOffset},100%,60%)`;
+  ctx.fillText(score, W/2, H*0.08);
+  ctx.restore();
+
+  // Multiplier
+  if(multiplier>1){
+    ctx.save();
+    ctx.textAlign='center';
+    ctx.font=`bold ${W*0.055}px 'Segoe UI',Arial`;
+    ctx.fillStyle=`hsl(60,100%,70%)`;
+    ctx.shadowBlur=10;
+    ctx.shadowColor='hsl(60,100%,70%)';
+    ctx.fillText(`×${multiplier}`, W/2, H*0.14);
+    ctx.restore();
+  }
+
+  // Phase indicator (top right)
+  const hue=PHASE_HUE[playerPhase];
+  ctx.save();
+  ctx.textAlign='right';
+  ctx.font=`bold ${W*0.04}px 'Segoe UI',Arial`;
+  ctx.fillStyle=`hsl(${hue},100%,70%)`;
+  ctx.shadowBlur=8;
+  ctx.shadowColor=`hsl(${hue},100%,70%)`;
+  ctx.fillText(playerPhase.toUpperCase(), W-14, H*0.055);
+  ctx.restore();
+
+  // Burst indicator
+  if(burstActive){
+    ctx.save();
+    ctx.textAlign='center';
+    ctx.font=`bold ${W*0.045}px 'Segoe UI',Arial`;
+    ctx.fillStyle=`hsl(60,100%,80%)`;
+    ctx.shadowBlur=20;
+    ctx.shadowColor='hsl(60,100%,70%)';
+    ctx.fillText('⚡ PHASE BURST', W/2, H*0.18);
+    ctx.restore();
+  }
+
+  drawCracks();
+}
+
+function drawStartScreen(){
+  ctx.save();
+  // Dim overlay
+  ctx.fillStyle='rgba(10,0,16,0.75)';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.textAlign='center';
+  // Title
+  ctx.font=`bold ${W*0.13}px 'Segoe UI',Arial`;
+  const tg=ctx.createLinearGradient(0,H*0.3,W,H*0.42);
+  tg.addColorStop(0,`hsl(300,100%,75%)`);
+  tg.addColorStop(1,`hsl(190,100%,75%)`);
+  ctx.fillStyle=tg;
+  ctx.shadowBlur=30;
+  ctx.shadowColor='hsl(300,100%,60%)';
+  ctx.fillText('VOID', W/2, H*0.36);
+  ctx.fillText('PIERCE', W/2, H*0.48);
+  ctx.shadowBlur=0;
+
+  // Subtitle
+  ctx.font=`${W*0.038}px 'Segoe UI',Arial`;
+  ctx.fillStyle='rgba(200,200,255,0.7)';
+  ctx.fillText('Phase-lock through collapsing rings', W/2, H*0.56);
+
+  // Instructions
+  ctx.font=`${W*0.033}px 'Segoe UI',Arial`;
+  ctx.fillStyle='rgba(200,200,255,0.5)';
+  ctx.fillText('TAP to toggle SURGE ↔ VOID phase', W/2, H*0.62);
+  ctx.fillText('Phase match = auto-thread • Wrong phase = time the gap', W/2, H*0.67);
+  ctx.fillText('3 cracks = shatter death', W/2, H*0.71);
+
+  // Tap prompt
+  const pulse=0.7+Math.sin(frameCount*0.06)*0.3;
+  ctx.globalAlpha=pulse;
+  ctx.font=`bold ${W*0.055}px 'Segoe UI',Arial`;
+  ctx.fillStyle=`hsl(${hueOffset},100%,75%)`;
+  ctx.shadowBlur=15;
+  ctx.shadowColor=`hsl(${hueOffset},100%,70%)`;
+  ctx.fillText('TAP TO START', W/2, H*0.82);
+
+  ctx.restore();
+}
+
+function drawGameOver(){
+  ctx.save();
+  ctx.fillStyle='rgba(10,0,16,0.82)';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.textAlign='center';
+
+  ctx.font=`bold ${W*0.1}px 'Segoe UI',Arial`;
+  ctx.fillStyle='hsl(30,100%,65%)';
+  ctx.shadowBlur=25;
+  ctx.shadowColor='hsl(30,100%,50%)';
+  ctx.fillText('SHATTERED', W/2, H*0.3);
+  ctx.shadowBlur=0;
+
+  ctx.font=`bold ${W*0.12}px 'Segoe UI',Arial`;
+  ctx.fillStyle=`hsl(${hueOffset},90%,80%)`;
+  ctx.shadowBlur=15;
+  ctx.shadowColor=`hsl(${hueOffset},100%,60%)`;
+  ctx.fillText(score, W/2, H*0.44);
+  ctx.shadowBlur=0;
+
+  ctx.font=`${W*0.04}px 'Segoe UI',Arial`;
+  ctx.fillStyle='rgba(200,200,255,0.6)';
+  ctx.fillText(`BEST: ${best}`, W/2, H*0.52);
+
+  if(multiplier>1||streak>0){
+    ctx.font=`${W*0.035}px 'Segoe UI',Arial`;
+    ctx.fillStyle='rgba(200,200,255,0.5)';
+    ctx.fillText(`Peak Streak: ${streak}  •  ×${multiplier}`, W/2, H*0.58);
+  }
+
+  const pulse=0.7+Math.sin(frameCount*0.07)*0.3;
+  ctx.globalAlpha=pulse;
+  ctx.font=`bold ${W*0.052}px 'Segoe UI',Arial`;
+  ctx.fillStyle=`hsl(${hueOffset},100%,75%)`;
+  ctx.shadowBlur=15;
+  ctx.shadowColor=`hsl(${hueOffset},100%,70%)`;
+  ctx.fillText('TAP TO RETRY', W/2, H*0.72);
+
+  ctx.restore();
+}
+
+// ── Background ──────────────────────────────────────────────────────────────
+function drawBG(){
+  const grad=ctx.createRadialGradient(W/2,H/2,0,W/2,H/2,Math.max(W,H)*0.8);
+  grad.addColorStop(0,`hsl(${hueOffset+240},40%,8%)`);
+  grad.addColorStop(1,`hsl(${hueOffset+260},60%,3%)`);
+  ctx.fillStyle=grad;
+  ctx.fillRect(0,0,W,H);
+  drawGrid();
+}
+
+// ── Main loop ───────────────────────────────────────────────────────────────
+function draw(){
+  ctx.save();
+  // Screen shake
+  if(shakeTimer>0){
+    const s=shakeAmt*(shakeTimer/18);
+    ctx.translate((Math.random()-0.5)*s,(Math.random()-0.5)*s);
+  }
+
+  drawBG();
+
+  if(state==='start'){
+    // draw some rings in background for flavor
+    for(const r of rings) drawRing(r);
+    drawStartScreen();
+  } else if(state==='playing'){
+    for(const r of rings) drawRing(r);
+    drawParticles();
+    drawPlayer();
+    drawHUD();
+  } else if(state==='gameover'){
+    for(const r of rings) drawRing(r);
+    drawParticles();
+    drawGameOver();
+  }
+
+  ctx.restore();
+}
+
+function loop(){
+  if(state!=='gameover'||particles.length>0||rings.length>0){
+    if(state==='start'||state==='playing') update();
+    else {
+      // gameover: still animate particles/rings
+      frameCount++;
+      hueOffset=(hueOffset+0.3)%360;
+      if(shakeTimer>0) shakeTimer--;
+      for(let i=particles.length-1;i>=0;i--){
+        const p=particles[i];
+        p.x+=p.vx; p.y+=p.vy;
+        p.vx*=0.92; p.vy*=0.92;
+        p.life-=p.decay;
+        if(p.life<=0) particles.splice(i,1);
+      }
+    }
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+loop();
+
+})();
+</script>
+</body>
+</html>
